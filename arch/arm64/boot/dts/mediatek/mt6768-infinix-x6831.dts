@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Device Tree Source for Infinix Hot 30 (x6831)
+ * SoC: MediaTek Helio G88 (MT6769H / MT6768 family)
+ *
+ * Initial mainline minimal-boot skeleton built from the decompiled
+ * downstream x6831-mt6768.dtb hardware map.
+ *
+ * Bring-up order:
+ *   1. memory + chosen (earlycon/uart0 + simplefb/ramoops)
+ *   2. mmc0 (eMMC) + usb gadget
+ *   3. I2C peripherals (ocp2138, ocp81375, rt9471, rt9759, aw87xxx, aw9610x, pn544)
+ *   4. DSI0 panel (ili7807s) + SPI touch (ILI7807S)
+ */
+
+/dts-v1/;
+
+#include "mt6768.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+
+/ {
+	model = "Infinix Hot 30 (x6831)";
+	compatible = "infinix,x6831", "mediatek,mt6768";
+
+	aliases {
+		serial0 = &uart0;
+		mmc0 = &mmc0;
+		mmc1 = &mmc1;
+	};
+
+	chosen {
+		stdout-path = "serial0:921600n8";
+		bootargs = "console=tty0 console=ttyS0,921600n8 earlycon=uart8250,mmio32,0x11002000";
+	};
+
+	/*
+	 * Base DRAM window verified from downstream x6831-mt6768.dtb.
+	 * Bootloader (lk) typically updates/appends the full RAM bank size at boot.
+	 */
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0 0x40000000 0 0x3e605000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* Optional pstore/ramoops region — verify non-overlapping address with lk */
+		ramoops: ramoops@48000000 {
+			compatible = "ramoops";
+			reg = <0 0x48000000 0 0x100000>;
+			record-size = <0x20000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x20000>;
+			ftrace-size = <0x0>;
+			no-map;
+			status = "disabled"; /* Enable once non-overlapping address is verified */
+		};
+	};
+};
+
+/*
+ * Debug UART (ttyS0, 921600n8)
+ */
+&uart0 {
+	status = "okay";
+};
+
+/*
+ * eMMC internal storage (0x11230000)
+ * Verify regulator supplies (vmmc-supply / vqmmc-supply) and pinctrl names against mt6768.dtsi.
+ */
+&mmc0 {
+	status = "okay";
+	bus-width = <8>;
+	max-frequency = <200000000>;
+	cap-mmc-highspeed;
+	mmc-hs200-1_8v;
+	mmc-hs400-1_8v;
+	no-sdio;
+	no-sd;
+	non-removable;
+};
+
+/*
+ * microSD card slot (0x11240000)
+ * Enable after verifying CD GPIO and regulator supplies in mt6768-xiaomi-merlin.dts.
+ */
+&mmc1 {
+	status = "disabled";
+	bus-width = <4>;
+	cap-sd-highspeed;
+	no-sdio;
+	no-mmc;
+};
+
+/*
+ * I2C0 (0x11007000, 100 kHz)
+ * Confirmed hardware on x6831:
+ *   - ocp2138@3e (display bias)
+ */
+&i2c0 {
+	clock-frequency = <100000>;
+	status = "okay";
+
+	/*
+	 * Enable once mainline/ported driver binding for ocp2138 is present:
+	 * display-bias@3e {
+	 *     compatible = "ocp2138";
+	 *     reg = <0x3e>;
+	 * };
+	 */
+};
+
+/*
+ * I2C3 (0x1100f000, 400 kHz)
+ * Confirmed hardware on x6831:
+ *   - aw9610x_sar@12 (irq-gpio = GPIO 6)
+ *   - pn544@28       (irq = GPIO 9, ven = GPIO 159, fw-dwnld = GPIO 24, clkreq = GPIO 11)
+ */
+&i2c3 {
+	clock-frequency = <400000>;
+	status = "disabled"; /* Enable as each peripheral driver is ported */
+};
+
+/*
+ * I2C5 (0x11016000)
+ * Confirmed hardware on x6831:
+ *   - rt9471 switching charger @ 0x53 (intr = GPIO 7, hvdcp20_dp = GPIO 42, tc30_dm = GPIO 160)
+ *   - rt9759 charge pump       @ 0x66 (intr = GPIO 4)
+ */
+&i2c5 {
+	clock-frequency = <400000>;
+	status = "disabled"; /* Enable with mainline rt9471 / rt9759 bindings */
+};
+
+/*
+ * I2C7 (0x11004000)
+ * Confirmed hardware on x6831:
+ *   - ocp81375@63 (backlight/flashled = GPIO 153)
+ *   - aw87xxx_pa@58 (speaker smart PA, dev_index = 0)
+ *   - aw87xxx_pa@59 (speaker smart PA, dev_index = 1)
+ */
+&i2c7 {
+	clock-frequency = <400000>;
+	status = "disabled"; /* Enable with ported backlight & audio smart PA bindings */
+};
+
+/*
+ * SPI2 (0x11012000)
+ * Confirmed hardware on x6831:
+ *   - cs0: cap_touch (Ilitek ILI7807S TDDI)
+ *   - cs1: focaltech_spi1
+ */
+&spi2 {
+	status = "disabled";
+};
+
+/*
+ * Hardware reference reminders from x6831-mt6768.dtb (not yet enabled):
+ *   - DSI0: 0x14014000 (1080x2460 IPS 90Hz ili7807s_fhdp_dsi_vdo_txd, MT6382 BDG/DSC)
+ *   - Side fingerprint: focaltech_fp (/dev/focaltech_fp)
+ */
