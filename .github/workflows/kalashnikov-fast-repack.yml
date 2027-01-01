@@ -120,7 +120,7 @@ jobs:
           ASSET_BASE_URL: https://raw.githubusercontent.com/Sorcerer-0/KALASHNIKOV6/Seven-Point-Three
         run: |
           set -euo pipefail
-          ASSETS_DIR=".github/assets"
+          ASSETS_DIR="${GITHUB_WORKSPACE}/.github/assets"
           mkdir -p "${ASSETS_DIR}"
 
           download_if_needed() {
@@ -147,21 +147,23 @@ jobs:
           mkdir -p "${OUT}"
 
           if [[ "${DTB_MODE}" == "mainline_x6831" ]]; then
-            DTS_PATH="arch/arm64/boot/dts/mediatek/mt6768-infinix-x6831.dts"
+            DTS_PATH="${GITHUB_WORKSPACE}/arch/arm64/boot/dts/mediatek/mt6768-infinix-x6831.dts"
             if [[ ! -f "${DTS_PATH}" ]]; then
               echo "::error::${DTS_PATH} not found in repo!"
               exit 1
             fi
             echo "Compiling ${DTS_PATH} (fast preprocessor + dtc)..."
             clang -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
-              -Iinclude -Iarch/arm64/boot/dts -Iarch/arm64/boot/dts/mediatek \
+              -I"${GITHUB_WORKSPACE}/include" \
+              -I"${GITHUB_WORKSPACE}/arch/arm64/boot/dts" \
+              -I"${GITHUB_WORKSPACE}/arch/arm64/boot/dts/mediatek" \
               "${DTS_PATH}" -o "${RUNNER_TEMP}/x6831.dts.preprocessed"
             dtc -I dts -O dtb -o "${OUT}/mt6768-infinix-x6831.dtb" \
               "${RUNNER_TEMP}/x6831.dts.preprocessed"
             echo "DTB_FILE=${OUT}/mt6768-infinix-x6831.dtb" >> "${GITHUB_ENV}"
             echo "DTB_LABEL=mt6768-infinix-x6831.dtb (mainline)" >> "${GITHUB_ENV}"
           else
-            cp ".github/assets/x6831-mt6768.dtb" "${OUT}/x6831-mt6768.dtb"
+            cp "${GITHUB_WORKSPACE}/.github/assets/x6831-mt6768.dtb" "${OUT}/x6831-mt6768.dtb"
             echo "DTB_FILE=${OUT}/x6831-mt6768.dtb" >> "${GITHUB_ENV}"
             echo "DTB_LABEL=x6831-mt6768.dtb (fallback asset)" >> "${GITHUB_ENV}"
           fi
@@ -186,7 +188,7 @@ jobs:
       - name: Repack OrangeFox and TWRP images (with version numbers)
         run: |
           set -euo pipefail
-          ASSETS_DIR=".github/assets"
+          ASSETS_DIR="${GITHUB_WORKSPACE}/.github/assets"
           MAGISKBOOT="${RUNNER_TEMP}/tools/magiskboot"
           OUT="${RUNNER_TEMP}/out"
           mkdir -p "${OUT}"
