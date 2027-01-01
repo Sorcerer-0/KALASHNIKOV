@@ -133,7 +133,7 @@ jobs:
             fi
           fi
 
-      - name: Configure kernel (Kalashnikov KV 7.4)
+      - name: Configure kernel (Kalashnikov KV 7.4 size-trimmed pre-boot)
         env:
           DEFCONFIG_TARGET: ${{ github.event.inputs.defconfig_target }}
         run: |
@@ -148,6 +148,7 @@ jobs:
           echo "Using base defconfig: ${DEFCONFIG_TARGET}"
           make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 "${DEFCONFIG_TARGET}"
 
+          # Core identity, size optimization, and essential pre-boot bring-up
           ./scripts/config --file "${RUNNER_TEMP}/build/.config" \
             --set-str CONFIG_LOCALVERSION "${LOCALVER}" \
             --disable CONFIG_LOCALVERSION_AUTO \
@@ -164,13 +165,79 @@ jobs:
             --enable CONFIG_PSTORE_CONSOLE \
             --enable CONFIG_PSTORE_RAM \
             --enable CONFIG_BLK_DEV_INITRD \
+            --enable CONFIG_MMC \
+            --enable CONFIG_MMC_MTK \
             --enable CONFIG_USB_GADGET \
+            --enable CONFIG_PHY_MTK_TPHY \
             --enable CONFIG_TMPFS \
             --enable CONFIG_DEVTMPFS \
             --enable CONFIG_DEVTMPFS_MOUNT \
+            --enable CONFIG_EXT4_FS \
+            --enable CONFIG_F2FS_FS \
+            --enable CONFIG_EROFS_FS \
+            --enable CONFIG_SQUASHFS \
+            --enable CONFIG_VFAT_FS \
             --enable CONFIG_FB_SIMPLE \
             --enable CONFIG_DRM_SIMPLEDRM \
             --enable CONFIG_SYSFB_SIMPLEFB
+
+          # Aggressive pre-boot trim to fit boot_a 32.00 MiB (Image.gz <= ~10.8 MiB)
+          ./scripts/config --file "${RUNNER_TEMP}/build/.config" \
+            --disable CONFIG_FTRACE \
+            --disable CONFIG_FUNCTION_TRACER \
+            --disable CONFIG_TRACING \
+            --disable CONFIG_KPROBES \
+            --disable CONFIG_UPROBES \
+            --disable CONFIG_PROFILING \
+            --disable CONFIG_PERF_EVENTS \
+            --disable CONFIG_BPF_SYSCALL \
+            --disable CONFIG_BPF_JIT \
+            --disable CONFIG_NET_CLS_BPF \
+            --disable CONFIG_KVM \
+            --disable CONFIG_VIRTUALIZATION \
+            --disable CONFIG_AUDIT \
+            --disable CONFIG_DEBUG_FS \
+            --disable CONFIG_DEBUG_KERNEL \
+            --disable CONFIG_SLUB_DEBUG \
+            --disable CONFIG_MAGIC_SYSRQ \
+            --disable CONFIG_KALLSYMS_ALL \
+            --disable CONFIG_MEDIA_SUPPORT \
+            --disable CONFIG_VIDEO_DEV \
+            --disable CONFIG_RC_CORE \
+            --disable CONFIG_SOUND \
+            --disable CONFIG_SND \
+            --disable CONFIG_BT \
+            --disable CONFIG_NFC \
+            --disable CONFIG_WIRELESS \
+            --disable CONFIG_WLAN \
+            --disable CONFIG_CFG80211 \
+            --disable CONFIG_MAC80211 \
+            --disable CONFIG_NETWORK_FILESYSTEMS \
+            --disable CONFIG_NFSD \
+            --disable CONFIG_NFS_FS \
+            --disable CONFIG_CIFS \
+            --disable CONFIG_BTRFS_FS \
+            --disable CONFIG_XFS_FS \
+            --disable CONFIG_OCFS2_FS \
+            --disable CONFIG_GFS2_FS \
+            --disable CONFIG_NTFS3_FS \
+            --disable CONFIG_DRM_NOUVEAU \
+            --disable CONFIG_DRM_RADEON \
+            --disable CONFIG_DRM_AMDGPU \
+            --disable CONFIG_DRM_TEGRA \
+            --disable CONFIG_DRM_MSM \
+            --disable CONFIG_DRM_EXYNOS \
+            --disable CONFIG_DRM_ROCKCHIP \
+            --disable CONFIG_DRM_SUN4I \
+            --disable CONFIG_DRM_VC4 \
+            --disable CONFIG_DRM_ETNAVIV \
+            --disable CONFIG_DRM_LIMA \
+            --disable CONFIG_DRM_PANFROST \
+            --disable CONFIG_DRM_PANTHOR \
+            --disable CONFIG_DRM_VIRTIO_GPU \
+            --disable CONFIG_DRM_VKMS \
+            --disable CONFIG_DRM_KOMEDA \
+            --disable CONFIG_INFINIBAND
 
           make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
@@ -186,8 +253,8 @@ jobs:
           IMAGE_SIZE="$(stat -c%s "${IMAGE_GZ}")"
           echo "Image.gz size: ${IMAGE_SIZE} bytes ($((IMAGE_SIZE / 1024)) KiB)"
 
-          if (( IMAGE_SIZE > 12582912 )); then
-            echo "::warning::Image.gz exceeds 12 MiB (${IMAGE_SIZE} bytes) — check boot_a 32 MiB total budget."
+          if (( IMAGE_SIZE > 11400000 )); then
+            echo "::warning::Image.gz (${IMAGE_SIZE} bytes) may still push boot-TWRP.img near/over 32.00 MiB."
           fi
 
           DTB_LOG="${RUNNER_TEMP}/out/dtb-probe.log"
@@ -275,15 +342,16 @@ jobs:
 
             "${MAGISKBOOT}" repack base.img "${out_img}"
 
-            local sz
+            local sz rem
             sz="$(stat -c%s "${out_img}")"
-            echo "${out_img} size: ${sz} bytes ($((sz / 1024)) KiB)"
+            rem=$((33554432 - sz))
+            echo "${out_img} size: ${sz} bytes ($((sz / 1024)) KiB), margin: ${rem} bytes"
 
             if (( sz > 33554432 )); then
               echo "::error::${label} (${sz} bytes) exceeds boot_a 32.00 MiB (33554432 bytes) limit!"
-              echo "OVER_LIMIT_${label}=true" >> "${OUT_DIR}/size-status.txt"
+              echo "OVER_LIMIT_${label}=${sz}" >> "${OUT_DIR}/size-status.txt"
             else
-              echo "OK_${label}=${sz}" >> "${OUT_DIR}/size-status.txt"
+              echo "PASS_${label}=${sz} (margin ${rem} B)" >> "${OUT_DIR}/size-status.txt"
             fi
           }
 
