@@ -11,6 +11,11 @@ on:
         description: 'Base defconfig in arch/arm64/configs (mt6768_android_defconfig, mt6768_defconfig, or defconfig)'
         required: true
         default: 'mt6768_android_defconfig'
+      sync_assets:
+        description: 'Download x6831-mt6768.dtb & base boot images and commit to repo if missing'
+        type: boolean
+        required: true
+        default: true
       make_release:
         description: 'Publish GitHub pre-release after successful build'
         type: boolean
@@ -22,7 +27,7 @@ permissions:
 
 jobs:
   build-kv74:
-    name: Build Kalashnikov KV 7.4 (arm64)
+    name: Build & Pack Kalashnikov KV 7.4 (arm64)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
 
@@ -31,6 +36,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+          token: ${{ github.token }}
 
       - name: Compute sequential release version (v<total>)
         env:
@@ -81,6 +87,45 @@ jobs:
             rsync tar unzip xz-utils zip zstd \
             clang lld llvm gcc-aarch64-linux-gnu
 
+      - name: Download & add x6831 DTB and base boot images to repo
+        env:
+          SYNC_ASSETS: ${{ github.event.inputs.sync_assets }}
+          ASSET_BASE_URL: https://raw.githubusercontent.com/Sorcerer-0/KALASHNIKOV6/Seven-Point-Three
+        run: |
+          set -euo pipefail
+          ASSETS_DIR=".github/assets"
+          mkdir -p "${ASSETS_DIR}"
+          CHANGED=0
+
+          download_if_needed() {
+            local url="$1"
+            local dst="$2"
+            if [[ ! -s "${dst}" ]]; then
+              echo "Downloading ${url} -> ${dst}"
+              curl -fL --retry 3 -o "${dst}" "${url}"
+              CHANGED=1
+            else
+              echo "Already present: ${dst} ($(stat -c%s "${dst}") bytes)"
+            fi
+          }
+
+          download_if_needed "${ASSET_BASE_URL}/x6831-mt6768.dtb" "${ASSETS_DIR}/x6831-mt6768.dtb"
+          download_if_needed "${ASSET_BASE_URL}/.github/boot_base.img.gz" "${ASSETS_DIR}/boot_base.img.gz"
+          download_if_needed "${ASSET_BASE_URL}/.github/twrp_base.img.gz" "${ASSETS_DIR}/twrp_base.img.gz"
+
+          ls -lh "${ASSETS_DIR}"
+
+          if [[ "${SYNC_ASSETS}" == "true" && "${CHANGED}" == "1" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -f "${ASSETS_DIR}/x6831-mt6768.dtb" "${ASSETS_DIR}/boot_base.img.gz" "${ASSETS_DIR}/twrp_base.img.gz"
+            if ! git diff --cached --quiet; then
+              git commit -m "assets: add x6831-mt6768.dtb and base boot images for KV 7.4 packing"
+              git push origin "HEAD:${GITHUB_REF_NAME}"
+              echo "Committed assets to ${GITHUB_REF_NAME}."
+            fi
+          fi
+
       - name: Configure kernel (Kalashnikov KV 7.4)
         env:
           DEFCONFIG_TARGET: ${{ github.event.inputs.defconfig_target }}
@@ -123,7 +168,7 @@ jobs:
 
           make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
-      - name: Build Image.gz and MT6768 DTBs
+      - name: Build Image.gz
         run: |
           set -euo pipefail
           NPROC="$(nproc)"
@@ -139,27 +184,76 @@ jobs:
             echo "::warning::Image.gz exceeds 12 MiB (${IMAGE_SIZE} bytes) — check boot_a 32 MiB total budget."
           fi
 
-          DTB_LOG="${RUNNER_TEMP}/out/dtb-probe.log"
-          : > "${DTB_LOG}"
-          mkdir -p "${RUNNER_TEMP}/out/dtbs"
+      - name: Fetch magiskboot tool
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/tools"
+          mkdir -p "${TOOLS_DIR}"
+          cd "${TOOLS_DIR}"
 
-          shopt -s nullglob
-          DTS_TARGETS=(
-            arch/arm64/boot/dts/mediatek/mt6768*.dts
-            arch/arm64/boot/dts/mediatek/*x6831*.dts
-            arch/arm64/boot/dts/mediatek/*infinix*.dts
-          )
-          for dts in "${DTS_TARGETS[@]}"; do
-            dtb_rel="${dts#arch/arm64/boot/dts/}"
-            dtb_rel="${dtb_rel%.dts}.dtb"
-            echo "=== Compiling ${dtb_rel} ===" | tee -a "${DTB_LOG}"
-            if make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 "${dtb_rel}" >> "${DTB_LOG}" 2>&1; then
-              echo "OK: ${dtb_rel}" | tee -a "${DTB_LOG}"
-              cp "${RUNNER_TEMP}/build/arch/arm64/boot/dts/${dtb_rel}" "${RUNNER_TEMP}/out/dtbs/"
+          # Grab latest official Magisk APK and extract x86_64 magiskboot
+          APK_URL="$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest | jq -r '.assets[] | select(.name | test("^Magisk-v.*\\.apk$")) | .browser_download_url' | head -n1)"
+          echo "Fetching Magisk APK from: ${APK_URL}"
+          curl -fL -o magisk.apk "${APK_URL}"
+          unzip -j -o magisk.apk "lib/x86_64/libmagiskboot.so" -d "${TOOLS_DIR}"
+          mv "${TOOLS_DIR}/libmagiskboot.so" "${TOOLS_DIR}/magiskboot"
+          chmod +x "${TOOLS_DIR}/magiskboot"
+          "${TOOLS_DIR}/magiskboot" --help | head -n 5 || true
+
+      - name: Pack flashable boot.img and boot-TWRP.img
+        run: |
+          set -euo pipefail
+          ASSETS_DIR="${GITHUB_WORKSPACE}/.github/assets"
+          MAGISKBOOT="${RUNNER_TEMP}/tools/magiskboot"
+          IMAGE_GZ="${RUNNER_TEMP}/build/arch/arm64/boot/Image.gz"
+          DTB_FILE="${ASSETS_DIR}/x6831-mt6768.dtb"
+          OUT_DIR="${RUNNER_TEMP}/out"
+          mkdir -p "${OUT_DIR}"
+
+          pack_image() {
+            local base_gz="$1"
+            local out_img="$2"
+            local label="$3"
+            local workdir="${RUNNER_TEMP}/pack_${label}"
+            rm -rf "${workdir}"
+            mkdir -p "${workdir}"
+            cd "${workdir}"
+
+            echo "=== Packing ${label} ==="
+            gzip -dc "${base_gz}" > base.img
+            "${MAGISKBOOT}" unpack base.img | tee "${OUT_DIR}/unpack_${label}.log"
+
+            if [[ -f kernel_dtb ]]; then
+              cp "${IMAGE_GZ}" kernel
+              cp "${DTB_FILE}" kernel_dtb
+              echo "Replaced kernel + kernel_dtb"
+            elif [[ -f dtb ]]; then
+              cp "${IMAGE_GZ}" kernel
+              cp "${DTB_FILE}" dtb
+              echo "Replaced kernel + dtb"
             else
-              echo "FAIL: ${dtb_rel} (see dtb-probe.log)" | tee -a "${DTB_LOG}"
+              cat "${IMAGE_GZ}" "${DTB_FILE}" > kernel
+              echo "Appended x6831-mt6768.dtb to Image.gz (Image.gz-dtb)"
             fi
-          done
+
+            "${MAGISKBOOT}" repack base.img "${out_img}"
+
+            local sz
+            sz="$(stat -c%s "${out_img}")"
+            echo "${out_img} size: ${sz} bytes ($((sz / 1024)) KiB)"
+
+            if (( sz > 33554432 )); then
+              echo "::error::${label} (${sz} bytes) exceeds boot_a 32.00 MiB (33554432 bytes) limit!"
+              echo "OVER_LIMIT_${label}=true" >> "${OUT_DIR}/size-status.txt"
+            else
+              echo "OK_${label}=${sz}" >> "${OUT_DIR}/size-status.txt"
+            fi
+          }
+
+          : > "${OUT_DIR}/size-status.txt"
+          pack_image "${ASSETS_DIR}/boot_base.img.gz" "${OUT_DIR}/kalashnikov-boot.img" "boot"
+          pack_image "${ASSETS_DIR}/twrp_base.img.gz" "${OUT_DIR}/kalashnikov-boot-TWRP.img" "twrp"
+          ls -lh "${OUT_DIR}/kalashnikov-boot.img" "${OUT_DIR}/kalashnikov-boot-TWRP.img"
 
       - name: Package build outputs
         run: |
@@ -170,18 +264,25 @@ jobs:
 
           cp "${RUNNER_TEMP}/build/arch/arm64/boot/Image.gz" "${PKG}/Image.gz"
           cp "${RUNNER_TEMP}/build/.config" "${PKG}/kernel.config"
-          cp "${OUT}/dtb-probe.log" "${PKG}/dtb-probe.log"
-          cp -r "${OUT}/dtbs" "${PKG}/dtbs"
+          cp "${GITHUB_WORKSPACE}/.github/assets/x6831-mt6768.dtb" "${PKG}/x6831-mt6768.dtb"
+          cp "${OUT}/kalashnikov-boot.img" "${PKG}/kalashnikov-boot.img"
+          cp "${OUT}/kalashnikov-boot-TWRP.img" "${PKG}/kalashnikov-boot-TWRP.img"
+          cp "${OUT}/size-status.txt" "${PKG}/size-status.txt"
 
           KERNEL_VER="$(make -s O="${RUNNER_TEMP}/build" ARCH=arm64 kernelrelease)"
           IMAGE_SIZE="$(stat -c%s "${PKG}/Image.gz")"
+          BOOT_SIZE="$(stat -c%s "${PKG}/kalashnikov-boot.img")"
+          TWRP_SIZE="$(stat -c%s "${PKG}/kalashnikov-boot-TWRP.img")"
           {
-            echo "Release      : ${REL_NAME}"
-            echo "Tag          : ${TAG_NAME}"
-            echo "Kernel Ver   : ${KERNEL_VER}"
-            echo "Image.gz     : ${IMAGE_SIZE} bytes"
-            echo "boot_a Limit : 33554432 bytes (32.00 MiB)"
-            echo "Built At     : $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            echo "Release        : ${REL_NAME}"
+            echo "Tag            : ${TAG_NAME}"
+            echo "Kernel Ver     : ${KERNEL_VER}"
+            echo "Image.gz       : ${IMAGE_SIZE} bytes"
+            echo "boot.img       : ${BOOT_SIZE} bytes"
+            echo "boot-TWRP.img  : ${TWRP_SIZE} bytes"
+            echo "boot_a Limit   : 33554432 bytes (32.00 MiB)"
+            echo "DTB Used       : x6831-mt6768.dtb"
+            echo "Built At       : $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
           } > "${PKG}/build-info.txt"
 
           cd "${RUNNER_TEMP}"
@@ -193,8 +294,9 @@ jobs:
         with:
           name: ${{ env.ART_NAME }}
           path: |
-            ${{ runner.temp }}/${{ env.ART_NAME }}.tar.gz
-            ${{ runner.temp }}/out/dtb-probe.log
+            ${{ runner.temp }}/out/kalashnikov-boot.img
+            ${{ runner.temp }}/out/kalashnikov-boot-TWRP.img
+            ${{ runner.temp }}/${{ env.ART_NAME }}/build-info.txt
           retention-days: 14
 
       - name: Publish GitHub Pre-Release (race-safe tag check)
@@ -223,11 +325,15 @@ jobs:
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
           cat "${RUNNER_TEMP}/${ART_NAME}/build-info.txt" > "${NOTES_FILE}"
           echo "" >> "${NOTES_FILE}"
-          echo "### DTB Probe Summary" >> "${NOTES_FILE}"
-          grep -E "^(OK:|FAIL:|===)" "${RUNNER_TEMP}/out/dtb-probe.log" >> "${NOTES_FILE}" || true
+          echo "### Size Check" >> "${NOTES_FILE}"
+          cat "${RUNNER_TEMP}/out/size-status.txt" >> "${NOTES_FILE}"
 
           gh release create "${FINAL_TAG}" \
-            "${RUNNER_TEMP}/${ART_NAME}.tar.gz" \
+            "${RUNNER_TEMP}/out/kalashnikov-boot.img" \
+            "${RUNNER_TEMP}/out/kalashnikov-boot-TWRP.img" \
+            "${RUNNER_TEMP}/${ART_NAME}/Image.gz" \
+            "${RUNNER_TEMP}/${ART_NAME}/x6831-mt6768.dtb" \
+            "${RUNNER_TEMP}/${ART_NAME}/build-info.txt" \
             --repo "${GITHUB_REPOSITORY}" \
             --title "${FINAL_NAME}" \
             --notes-file "${NOTES_FILE}" \
