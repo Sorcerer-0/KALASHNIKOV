@@ -168,15 +168,18 @@ jobs:
           ls -lh "${OUT}"/*.dtb
 
       - name: Fetch magiskboot tool
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           TOOLS_DIR="${RUNNER_TEMP}/tools"
           mkdir -p "${TOOLS_DIR}"
           cd "${TOOLS_DIR}"
 
-          APK_URL="$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest | jq -r '.assets[] | select(.name | test("^Magisk-v.*\\.apk$")) | .browser_download_url' | head -n1)"
-          curl -fL -o magisk.apk "${APK_URL}"
-          unzip -j -o magisk.apk "lib/x86_64/libmagiskboot.so" -d "${TOOLS_DIR}"
+          gh release download --repo topjohnwu/Magisk --pattern 'Magisk-v*.apk' --dir "${TOOLS_DIR}"
+          APK_FILE="$(ls "${TOOLS_DIR}"/Magisk-v*.apk | head -n1)"
+          echo "Using Magisk APK: ${APK_FILE}"
+          unzip -j -o "${APK_FILE}" "lib/x86_64/libmagiskboot.so" -d "${TOOLS_DIR}"
           mv "${TOOLS_DIR}/libmagiskboot.so" "${TOOLS_DIR}/magiskboot"
           chmod +x "${TOOLS_DIR}/magiskboot"
 
