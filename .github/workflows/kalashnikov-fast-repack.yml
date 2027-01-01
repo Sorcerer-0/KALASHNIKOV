@@ -1,0 +1,312 @@
+name: Kalashnikov KV 7.4 Fast Repack
+
+on:
+  workflow_dispatch:
+    inputs:
+      ts_num:
+        description: 'Milestone TS number (increment only on major breakthroughs)'
+        required: true
+        default: '1'
+      source_release_tag:
+        description: 'Existing release tag containing Image.gz (e.g. kalashnikov-ts1-v4 or latest)'
+        required: true
+        default: 'latest'
+      dtb_mode:
+        description: 'DTB to compile/pack'
+        type: choice
+        options:
+          - mainline_x6831
+          - fallback
+        default: mainline_x6831
+      make_release:
+        description: 'Publish GitHub pre-release after repack'
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  fast-repack:
+    name: Fast DTB Compile & Repack (OrangeFox + TWRP)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Compute sequential release version (v<total>)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TS_INPUT: ${{ github.event.inputs.ts_num }}
+        run: |
+          set -euo pipefail
+          TS_NUM="${TS_INPUT}"
+          if ! [[ "${TS_NUM}" =~ ^[0-9]+$ ]]; then
+            echo "Invalid ts_num: ${TS_NUM}"
+            exit 1
+          fi
+
+          EXISTING_TAGS="$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null || true)"
+          MAX_V=0
+          while IFS= read -r tag; do
+            if [[ "${tag}" =~ -v([0-9]+)$ ]]; then
+              NUM="${BASH_REMATCH[1]}"
+              if (( NUM > MAX_V )); then
+                MAX_V="${NUM}"
+              fi
+            fi
+          done <<< "${EXISTING_TAGS}"
+
+          VER_NUM=$((MAX_V + 1))
+          TAG_NAME="kalashnikov-ts${TS_NUM}-v${VER_NUM}"
+          REL_NAME="Kalashnikov KV 7.4 Pre-Boot TS ${TS_NUM} (v${VER_NUM})"
+          ART_NAME="kalashnikov-kv74-ts${TS_NUM}-v${VER_NUM}"
+          OFX_IMG="kalashnikov-kv74-orangefox-ts${TS_NUM}-v${VER_NUM}.img"
+          TWRP_IMG="kalashnikov-kv74-twrp-ts${TS_NUM}-v${VER_NUM}.img"
+
+          echo "TS_NUM=${TS_NUM}" >> "${GITHUB_ENV}"
+          echo "VER_NUM=${VER_NUM}" >> "${GITHUB_ENV}"
+          echo "TAG_NAME=${TAG_NAME}" >> "${GITHUB_ENV}"
+          echo "REL_NAME=${REL_NAME}" >> "${GITHUB_ENV}"
+          echo "ART_NAME=${ART_NAME}" >> "${GITHUB_ENV}"
+          echo "OFX_IMG=${OFX_IMG}" >> "${GITHUB_ENV}"
+          echo "TWRP_IMG=${TWRP_IMG}" >> "${GITHUB_ENV}"
+
+          echo "Planned Release  : ${REL_NAME} (${TAG_NAME})"
+          echo "OrangeFox Output : ${OFX_IMG}"
+          echo "TWRP Output      : ${TWRP_IMG}"
+
+      - name: Install lightweight DTB & repack tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison curl device-tree-compiler flex git jq \
+            libssl-dev make python3 unzip xz-utils \
+            clang lld llvm
+
+      - name: Download Image.gz from existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SRC_TAG: ${{ github.event.inputs.source_release_tag }}
+        run: |
+          set -euo pipefail
+          WORK="${RUNNER_TEMP}/fast"
+          mkdir -p "${WORK}"
+
+          if [[ "${SRC_TAG}" == "latest" ]]; then
+            RESOLVED_TAG="$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 --json tagName --jq '.[0].tagName')"
+          else
+            RESOLVED_TAG="${SRC_TAG}"
+          fi
+          echo "Downloading Image.gz from release: ${RESOLVED_TAG}"
+          gh release download "${RESOLVED_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "Image.gz" \
+            --dir "${WORK}"
+
+          test -s "${WORK}/Image.gz"
+          echo "SRC_RELEASE=${RESOLVED_TAG}" >> "${GITHUB_ENV}"
+          echo "IMAGE_GZ=${WORK}/Image.gz" >> "${GITHUB_ENV}"
+          ls -lh "${WORK}/Image.gz"
+
+      - name: Ensure base OrangeFox & TWRP images exist
+        env:
+          ASSET_BASE_URL: https://raw.githubusercontent.com/Sorcerer-0/KALASHNIKOV6/Seven-Point-Three
+        run: |
+          set -euo pipefail
+          ASSETS_DIR=".github/assets"
+          mkdir -p "${ASSETS_DIR}"
+
+          download_if_needed() {
+            local url="$1"
+            local dst="$2"
+            if [[ ! -s "${dst}" ]]; then
+              echo "Downloading ${url} -> ${dst}"
+              curl -fL --retry 3 -o "${dst}" "${url}"
+            else
+              echo "Using local asset: ${dst} ($(stat -c%s "${dst}") bytes)"
+            fi
+          }
+
+          download_if_needed "${ASSET_BASE_URL}/x6831-mt6768.dtb" "${ASSETS_DIR}/x6831-mt6768.dtb"
+          download_if_needed "${ASSET_BASE_URL}/.github/boot_base.img.gz" "${ASSETS_DIR}/boot_base.img.gz"
+          download_if_needed "${ASSET_BASE_URL}/.github/twrp_base.img.gz" "${ASSETS_DIR}/twrp_base.img.gz"
+
+      - name: Prepare DTB (compile mainline x6831 or use fallback)
+        env:
+          DTB_MODE: ${{ github.event.inputs.dtb_mode }}
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/out"
+          mkdir -p "${OUT}"
+
+          if [[ "${DTB_MODE}" == "mainline_x6831" ]]; then
+            DTS_PATH="arch/arm64/boot/dts/mediatek/mt6768-infinix-x6831.dts"
+            if [[ ! -f "${DTS_PATH}" ]]; then
+              echo "::error::${DTS_PATH} not found in repo!"
+              exit 1
+            fi
+            echo "Compiling ${DTS_PATH} (fast preprocessor + dtc)..."
+            clang -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+              -Iinclude -Iarch/arm64/boot/dts -Iarch/arm64/boot/dts/mediatek \
+              "${DTS_PATH}" -o "${RUNNER_TEMP}/x6831.dts.preprocessed"
+            dtc -I dts -O dtb -o "${OUT}/mt6768-infinix-x6831.dtb" \
+              "${RUNNER_TEMP}/x6831.dts.preprocessed"
+            echo "DTB_FILE=${OUT}/mt6768-infinix-x6831.dtb" >> "${GITHUB_ENV}"
+            echo "DTB_LABEL=mt6768-infinix-x6831.dtb (mainline)" >> "${GITHUB_ENV}"
+          else
+            cp ".github/assets/x6831-mt6768.dtb" "${OUT}/x6831-mt6768.dtb"
+            echo "DTB_FILE=${OUT}/x6831-mt6768.dtb" >> "${GITHUB_ENV}"
+            echo "DTB_LABEL=x6831-mt6768.dtb (fallback asset)" >> "${GITHUB_ENV}"
+          fi
+          ls -lh "${OUT}"/*.dtb
+
+      - name: Fetch magiskboot tool
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/tools"
+          mkdir -p "${TOOLS_DIR}"
+          cd "${TOOLS_DIR}"
+
+          APK_URL="$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest | jq -r '.assets[] | select(.name | test("^Magisk-v.*\\.apk$")) | .browser_download_url' | head -n1)"
+          curl -fL -o magisk.apk "${APK_URL}"
+          unzip -j -o magisk.apk "lib/x86_64/libmagiskboot.so" -d "${TOOLS_DIR}"
+          mv "${TOOLS_DIR}/libmagiskboot.so" "${TOOLS_DIR}/magiskboot"
+          chmod +x "${TOOLS_DIR}/magiskboot"
+
+      - name: Repack OrangeFox and TWRP images (with version numbers)
+        run: |
+          set -euo pipefail
+          ASSETS_DIR=".github/assets"
+          MAGISKBOOT="${RUNNER_TEMP}/tools/magiskboot"
+          OUT="${RUNNER_TEMP}/out"
+          mkdir -p "${OUT}"
+
+          pack_image() {
+            local base_gz="$1"
+            local out_name="$2"
+            local label="$3"
+            local out_img="${OUT}/${out_name}"
+            local workdir="${RUNNER_TEMP}/pack_${label}"
+            rm -rf "${workdir}"
+            mkdir -p "${workdir}"
+            cd "${workdir}"
+
+            echo "=== Packing ${label} -> ${out_name} ==="
+            gzip -dc "${base_gz}" > base.img
+            "${MAGISKBOOT}" unpack base.img
+
+            if [[ -f kernel_dtb ]]; then
+              cp "${IMAGE_GZ}" kernel
+              cp "${DTB_FILE}" kernel_dtb
+              echo "Replaced kernel + kernel_dtb"
+            elif [[ -f dtb ]]; then
+              cp "${IMAGE_GZ}" kernel
+              cp "${DTB_FILE}" dtb
+              echo "Replaced kernel + dtb"
+            else
+              cat "${IMAGE_GZ}" "${DTB_FILE}" > kernel
+              echo "Appended DTB to Image.gz (Image.gz-dtb)"
+            fi
+
+            "${MAGISKBOOT}" repack base.img "${out_img}"
+
+            local sz rem
+            sz="$(stat -c%s "${out_img}")"
+            rem=$((33554432 - sz))
+            echo "${out_name}: ${sz} bytes ($((sz / 1024)) KiB), margin: ${rem} bytes"
+
+            if (( sz > 33554432 )); then
+              echo "::error::${out_name} (${sz} bytes) exceeds boot_a 32.00 MiB (33554432 bytes) limit!"
+              echo "OVER_LIMIT_${label}=${sz}" >> "${OUT}/size-status.txt"
+            else
+              echo "PASS_${label}=${sz} (margin ${rem} B)" >> "${OUT}/size-status.txt"
+            fi
+          }
+
+          : > "${OUT}/size-status.txt"
+          pack_image "${ASSETS_DIR}/boot_base.img.gz" "${OFX_IMG}" "orangefox"
+          pack_image "${ASSETS_DIR}/twrp_base.img.gz" "${TWRP_IMG}" "twrp"
+          ls -lh "${OUT}/${OFX_IMG}" "${OUT}/${TWRP_IMG}"
+
+      - name: Write build info
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/out"
+          IMAGE_SIZE="$(stat -c%s "${IMAGE_GZ}")"
+          DTB_SIZE="$(stat -c%s "${DTB_FILE}")"
+          OFX_SIZE="$(stat -c%s "${OUT}/${OFX_IMG}")"
+          TWRP_SIZE="$(stat -c%s "${OUT}/${TWRP_IMG}")"
+
+          {
+            echo "Release          : ${REL_NAME}"
+            echo "Tag              : ${TAG_NAME}"
+            echo "Source Image.gz  : ${SRC_RELEASE} (${IMAGE_SIZE} bytes)"
+            echo "DTB Used         : ${DTB_LABEL} (${DTB_SIZE} bytes)"
+            echo "OrangeFox Image  : ${OFX_IMG} (${OFX_SIZE} bytes)"
+            echo "TWRP Image       : ${TWRP_IMG} (${TWRP_SIZE} bytes)"
+            echo "boot_a Limit     : 33554432 bytes (32.00 MiB)"
+            echo "Repacked At      : $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          } > "${OUT}/build-info.txt"
+          cat "${OUT}/build-info.txt"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ART_NAME }}
+          path: |
+            ${{ runner.temp }}/out/${{ env.OFX_IMG }}
+            ${{ runner.temp }}/out/${{ env.TWRP_IMG }}
+            ${{ runner.temp }}/out/build-info.txt
+          retention-days: 14
+
+      - name: Publish GitHub Pre-Release (race-safe tag check)
+        if: ${{ github.event.inputs.make_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          EXISTING_TAGS="$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null || true)"
+          MAX_V=0
+          while IFS= read -r tag; do
+            if [[ "${tag}" =~ -v([0-9]+)$ ]]; then
+              NUM="${BASH_REMATCH[1]}"
+              if (( NUM > MAX_V )); then
+                MAX_V="${NUM}"
+              fi
+            fi
+          done <<< "${EXISTING_TAGS}"
+
+          FINAL_V=$((MAX_V + 1))
+          FINAL_TAG="kalashnikov-ts${TS_NUM}-v${FINAL_V}"
+          FINAL_NAME="Kalashnikov KV 7.4 Pre-Boot TS ${TS_NUM} (v${FINAL_V})"
+
+          FINAL_OFX="kalashnikov-kv74-orangefox-ts${TS_NUM}-v${FINAL_V}.img"
+          FINAL_TWRP="kalashnikov-kv74-twrp-ts${TS_NUM}-v${FINAL_V}.img"
+          mv "${RUNNER_TEMP}/out/${OFX_IMG}" "${RUNNER_TEMP}/out/${FINAL_OFX}"
+          mv "${RUNNER_TEMP}/out/${TWRP_IMG}" "${RUNNER_TEMP}/out/${FINAL_TWRP}"
+
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          cat "${RUNNER_TEMP}/out/build-info.txt" > "${NOTES_FILE}"
+          echo "" >> "${NOTES_FILE}"
+          echo "### Size Check" >> "${NOTES_FILE}"
+          cat "${RUNNER_TEMP}/out/size-status.txt" >> "${NOTES_FILE}"
+
+          echo "Publishing ${FINAL_NAME} (${FINAL_TAG})..."
+          gh release create "${FINAL_TAG}" \
+            "${RUNNER_TEMP}/out/${FINAL_OFX}" \
+            "${RUNNER_TEMP}/out/${FINAL_TWRP}" \
+            "${IMAGE_GZ}" \
+            "${DTB_FILE}" \
+            "${RUNNER_TEMP}/out/build-info.txt" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${FINAL_NAME}" \
+            --notes-file "${NOTES_FILE}" \
+            --prerelease
