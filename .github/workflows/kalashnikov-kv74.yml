@@ -1,0 +1,234 @@
+name: Kalashnikov KV 7.4 Pre-Boot
+
+on:
+  workflow_dispatch:
+    inputs:
+      ts_num:
+        description: 'Milestone TS number (increment only on major breakthroughs)'
+        required: true
+        default: '1'
+      defconfig_target:
+        description: 'Base defconfig in arch/arm64/configs (mt6768_android_defconfig, mt6768_defconfig, or defconfig)'
+        required: true
+        default: 'mt6768_android_defconfig'
+      make_release:
+        description: 'Publish GitHub pre-release after successful build'
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-kv74:
+    name: Build Kalashnikov KV 7.4 (arm64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Compute sequential release version (v<total>)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TS_INPUT: ${{ github.event.inputs.ts_num }}
+        run: |
+          set -euo pipefail
+          TS_NUM="${TS_INPUT}"
+          if ! [[ "${TS_NUM}" =~ ^[0-9]+$ ]]; then
+            echo "Invalid ts_num: ${TS_NUM}"
+            exit 1
+          fi
+
+          EXISTING_TAGS="$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null || true)"
+          MAX_V=0
+          while IFS= read -r tag; do
+            if [[ "${tag}" =~ -v([0-9]+)$ ]]; then
+              NUM="${BASH_REMATCH[1]}"
+              if (( NUM > MAX_V )); then
+                MAX_V="${NUM}"
+              fi
+            fi
+          done <<< "${EXISTING_TAGS}"
+
+          VER_NUM=$((MAX_V + 1))
+          TAG_NAME="kalashnikov-ts${TS_NUM}-v${VER_NUM}"
+          REL_NAME="Kalashnikov KV 7.4 Pre-Boot TS ${TS_NUM} (v${VER_NUM})"
+          ART_NAME="kalashnikov-kv74-ts${TS_NUM}-v${VER_NUM}"
+
+          echo "TS_NUM=${TS_NUM}" >> "${GITHUB_ENV}"
+          echo "VER_NUM=${VER_NUM}" >> "${GITHUB_ENV}"
+          echo "TAG_NAME=${TAG_NAME}" >> "${GITHUB_ENV}"
+          echo "REL_NAME=${REL_NAME}" >> "${GITHUB_ENV}"
+          echo "ART_NAME=${ART_NAME}" >> "${GITHUB_ENV}"
+          echo "LOCALVER=-kalashnikov-kv74-ts${TS_NUM}-v${VER_NUM}" >> "${GITHUB_ENV}"
+
+          echo "Initial Release Name : ${REL_NAME}"
+          echo "Initial Release Tag  : ${TAG_NAME}"
+          echo "Initial Artifact     : ${ART_NAME}"
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git jq \
+            kmod libelf-dev libncurses-dev libssl-dev lz4 python3 \
+            rsync tar unzip xz-utils zip zstd \
+            clang lld llvm gcc-aarch64-linux-gnu
+
+      - name: Configure kernel (Kalashnikov KV 7.4)
+        env:
+          DEFCONFIG_TARGET: ${{ github.event.inputs.defconfig_target }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/build" "${RUNNER_TEMP}/out"
+
+          if [[ ! -f "arch/arm64/configs/${DEFCONFIG_TARGET}" ]]; then
+            echo "::warning::${DEFCONFIG_TARGET} not found; falling back to defconfig"
+            DEFCONFIG_TARGET="defconfig"
+          fi
+
+          echo "Using base defconfig: ${DEFCONFIG_TARGET}"
+          make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 "${DEFCONFIG_TARGET}"
+
+          # Apply Kalashnikov KV 7.4 minimal pre-boot & size options
+          ./scripts/config --file "${RUNNER_TEMP}/build/.config" \
+            --set-str CONFIG_LOCALVERSION "${LOCALVER}" \
+            --disable CONFIG_LOCALVERSION_AUTO \
+            --set-str CONFIG_EXTRA_FIRMWARE "" \
+            --set-str CONFIG_EXTRA_FIRMWARE_DIR "" \
+            --enable CONFIG_ARCH_MEDIATEK \
+            --enable CONFIG_CC_OPTIMIZE_FOR_SIZE \
+            --enable CONFIG_DEBUG_INFO_NONE \
+            --disable CONFIG_DEBUG_INFO_DWARF4 \
+            --disable CONFIG_DEBUG_INFO_DWARF5 \
+            --disable CONFIG_DEBUG_INFO_BTF \
+            --enable CONFIG_SERIAL_8250_MT6577 \
+            --enable CONFIG_PSTORE \
+            --enable CONFIG_PSTORE_CONSOLE \
+            --enable CONFIG_PSTORE_RAM \
+            --enable CONFIG_BLK_DEV_INITRD \
+            --enable CONFIG_USB_GADGET \
+            --enable CONFIG_TMPFS \
+            --enable CONFIG_DEVTMPFS \
+            --enable CONFIG_DEVTMPFS_MOUNT \
+            --enable CONFIG_FB_SIMPLE \
+            --enable CONFIG_DRM_SIMPLEDRM \
+            --enable CONFIG_SYSFB_SIMPLEFB
+
+          make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+      - name: Build Image.gz and MT6768 DTBs
+        run: |
+          set -euo pipefail
+          NPROC="$(nproc)"
+
+          echo "Building Image.gz with ${NPROC} threads..."
+          make -j"${NPROC}" O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 Image.gz
+
+          IMAGE_GZ="${RUNNER_TEMP}/build/arch/arm64/boot/Image.gz"
+          IMAGE_SIZE="$(stat -c%s "${IMAGE_GZ}")"
+          echo "Image.gz size: ${IMAGE_SIZE} bytes ($((IMAGE_SIZE / 1024)) KiB)"
+
+          if (( IMAGE_SIZE > 12582912 )); then
+            echo "::warning::Image.gz exceeds 12 MiB (${IMAGE_SIZE} bytes) — check boot_a 32 MiB total budget."
+          fi
+
+          DTB_LOG="${RUNNER_TEMP}/out/dtb-probe.log"
+          : > "${DTB_LOG}"
+          mkdir -p "${RUNNER_TEMP}/out/dtbs"
+
+          shopt -s nullglob
+          DTS_TARGETS=(
+            arch/arm64/boot/dts/mediatek/mt6768*.dts
+            arch/arm64/boot/dts/mediatek/*x6831*.dts
+            arch/arm64/boot/dts/mediatek/*infinix*.dts
+          )
+          for dts in "${DTS_TARGETS[@]}"; do
+            dtb_rel="${dts#arch/arm64/boot/dts/}"
+            dtb_rel="${dtb_rel%.dts}.dtb"
+            echo "=== Compiling ${dtb_rel} ===" | tee -a "${DTB_LOG}"
+            if make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 "${dtb_rel}" >> "${DTB_LOG}" 2>&1; then
+              echo "OK: ${dtb_rel}" | tee -a "${DTB_LOG}"
+              cp "${RUNNER_TEMP}/build/arch/arm64/boot/dts/${dtb_rel}" "${RUNNER_TEMP}/out/dtbs/"
+            else
+              echo "FAIL: ${dtb_rel} (see dtb-probe.log)" | tee -a "${DTB_LOG}"
+            fi
+          done
+
+      - name: Package build outputs
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/out"
+          PKG="${RUNNER_TEMP}/${ART_NAME}"
+          mkdir -p "${PKG}"
+
+          cp "${RUNNER_TEMP}/build/arch/arm64/boot/Image.gz" "${PKG}/Image.gz"
+          cp "${RUNNER_TEMP}/build/.config" "${PKG}/kernel.config"
+          cp "${OUT}/dtb-probe.log" "${PKG}/dtb-probe.log"
+          cp -r "${OUT}/dtbs" "${PKG}/dtbs"
+
+          KERNEL_VER="$(make -s O="${RUNNER_TEMP}/build" ARCH=arm64 kernelrelease)"
+          IMAGE_SIZE="$(stat -c%s "${PKG}/Image.gz")"
+          {
+            echo "Release      : ${REL_NAME}"
+            echo "Tag          : ${TAG_NAME}"
+            echo "Kernel Ver   : ${KERNEL_VER}"
+            echo "Image.gz     : ${IMAGE_SIZE} bytes"
+            echo "boot_a Limit : 33554432 bytes (32.00 MiB)"
+            echo "Built At     : $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          } > "${PKG}/build-info.txt"
+
+          cd "${RUNNER_TEMP}"
+          tar -czf "${ART_NAME}.tar.gz" "${ART_NAME}"
+          ls -lh "${ART_NAME}.tar.gz"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ART_NAME }}
+          path: |
+            ${{ runner.temp }}/${{ env.ART_NAME }}.tar.gz
+            ${{ runner.temp }}/out/dtb-probe.log
+          retention-days: 14
+
+      - name: Publish GitHub Pre-Release (race-safe tag check)
+        if: ${{ github.event.inputs.make_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          EXISTING_TAGS="$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null || true)"
+          MAX_V=0
+          while IFS= read -r tag; do
+            if [[ "${tag}" =~ -v([0-9]+)$ ]]; then
+              NUM="${BASH_REMATCH[1]}"
+              if (( NUM > MAX_V )); then
+                MAX_V="${NUM}"
+              fi
+            fi
+          done <<< "${EXISTING_TAGS}"
+
+          FINAL_V=$((MAX_V + 1))
+          FINAL_TAG="kalashnikov-ts${TS_NUM}-v${FINAL_V}"
+          FINAL_NAME="Kalashnikov KV 7.4 Pre-Boot TS ${TS_NUM} (v${FINAL_V})"
+          echo "Publishing ${FINAL_NAME} (${FINAL_TAG})..."
+
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          cat "${RUNNER_TEMP}/${ART_NAME}/build-info.txt" > "${NOTES_FILE}"
+          echo "" >> "${NOTES_FILE}"
+          echo "### DTB Probe Summary" >> "${NOTES_FILE}"
+          grep -E "^(OK:|FAIL:|===)" "${RUNNER_TEMP}/out/dtb-probe.log" >> "${NOTES_FILE}" || true
+
+          gh release create "${FINAL_TAG}" \
+            "${RUNNER_TEMP}/${ART_NAME}.tar.gz" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${FINAL_NAME}" \
+            --notes-file "${NOTES_FILE}" \
+            --prerelease
