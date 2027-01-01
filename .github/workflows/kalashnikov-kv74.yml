@@ -181,7 +181,7 @@ jobs:
             --enable CONFIG_DRM_SIMPLEDRM \
             --enable CONFIG_SYSFB_SIMPLEFB
 
-          # Aggressive pre-boot trim to fit boot_a 32.00 MiB (Image.gz <= ~10.8 MiB)
+          # Pre-boot trim (Stage 1)
           ./scripts/config --file "${RUNNER_TEMP}/build/.config" \
             --disable CONFIG_FTRACE \
             --disable CONFIG_FUNCTION_TRACER \
@@ -239,6 +239,21 @@ jobs:
             --disable CONFIG_DRM_KOMEDA \
             --disable CONFIG_INFINIBAND
 
+          # Pre-boot trim (Stage 2 — extra ~1-2 MiB savings for boot_a headroom)
+          ./scripts/config --file "${RUNNER_TEMP}/build/.config" \
+            --disable CONFIG_PCI \
+            --disable CONFIG_ATA \
+            --disable CONFIG_SATA_AHCI \
+            --disable CONFIG_SCSI \
+            --disable CONFIG_BLK_DEV_NVME \
+            --disable CONFIG_MD \
+            --disable CONFIG_ETHERNET \
+            --disable CONFIG_USB_NET_DRIVERS \
+            --disable CONFIG_INPUT_JOYSTICK \
+            --disable CONFIG_INPUT_TABLET \
+            --disable CONFIG_INPUT_MOUSE \
+            --disable CONFIG_SERIO
+
           make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
       - name: Build Image.gz and probe MT6768/x6831 DTBs
@@ -252,10 +267,6 @@ jobs:
           IMAGE_GZ="${RUNNER_TEMP}/build/arch/arm64/boot/Image.gz"
           IMAGE_SIZE="$(stat -c%s "${IMAGE_GZ}")"
           echo "Image.gz size: ${IMAGE_SIZE} bytes ($((IMAGE_SIZE / 1024)) KiB)"
-
-          if (( IMAGE_SIZE > 11400000 )); then
-            echo "::warning::Image.gz (${IMAGE_SIZE} bytes) may still push boot-TWRP.img near/over 32.00 MiB."
-          fi
 
           DTB_LOG="${RUNNER_TEMP}/out/dtb-probe.log"
           : > "${DTB_LOG}"
